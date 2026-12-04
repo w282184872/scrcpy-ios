@@ -11,8 +11,10 @@ on:
   push:
     branches: [main]
   schedule:
-    # 每天 UTC 0 点（北京时间 8 点）自动同步上游并构建
+    # 每天 UTC 0 点（北京时间 8 点）与 UTC 6 点（北京时间 14 点）各尝试一次；
+    # GitHub 的 macOS runner 在高峰时段经常排队超时，两个时段提高成功率。
     - cron: '0 0 * * *'
+    - cron: '0 6 * * *'
 
 permissions:
   contents: write
@@ -25,7 +27,7 @@ jobs:
     steps:
       - name: 同步上游仓库
         # 用 GitHub 官方 merge-upstream API 把上游新提交合并进本 fork，保留本地改动；
-        # 已是最新时接口返回 204，非 fork 仓库直接跳过。
+        # 已是最新时接口返回 merge_type=none，不会产生新提交；非 fork 仓库直接跳过。
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
