@@ -1,7 +1,7 @@
 name: 同步上游并构建未签名 IPA
 
 # 依据官方文档 docs/building.md：
-#   环境 macOS + Xcode 26.6 + XcodeGen + CMake
+#   环境 macOS + Xcode 26（取镜像内最新）+ XcodeGen + CMake
 #   命令 scripts/build-ios.sh device
 # 产物 build/Scrcpy-unsigned.ipa 未签名，安装前需用自己的证书和描述文件签名。
 # 流程：先同步上游新提交，再构建，最后把 IPA 发布到本仓库 Releases。
@@ -20,7 +20,7 @@ permissions:
 jobs:
   build:
     name: 构建 iOS 设备版
-    runs-on: macos-26
+    runs-on: macos-15
     timeout-minutes: 60
     steps:
       - name: 同步上游仓库
@@ -41,9 +41,13 @@ jobs:
         with:
           ref: main
 
-      - name: 固定 Xcode 26.6
-        # 官方文档写明首轮构建使用 Xcode 26.6；runner 默认即为该版本，这里显式固定。
-        run: sudo xcode-select -s /Applications/Xcode_26.6.app
+      - name: 固定 Xcode 26
+        # 官方文档使用 Xcode 26.6；macos-15 镜像提供到 26.3，这里取镜像内最新的 26.x。
+        # macos-26 镜像提供 26.6，换回时无需改这里。
+        run: |
+          xcode=$(ls -d /Applications/Xcode_26.*.app | sort -V | tail -1)
+          sudo xcode-select -s "$xcode"
+          xcodebuild -version
 
       - name: 安装构建工具
         # 官方文档：brew install xcodegen cmake
