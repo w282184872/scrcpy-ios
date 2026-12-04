@@ -1,17 +1,21 @@
-name: 构建未签名 IPA
+name: 同步上游并构建未签名 IPA
 
 # 依据官方文档 docs/building.md：
 #   环境 macOS + Xcode 26.6 + XcodeGen + CMake
 #   命令 scripts/build-ios.sh device
 # 产物 build/Scrcpy-unsigned.ipa 未签名，安装前需用自己的证书和描述文件签名。
+# 流程：先同步上游新提交，再构建，最后把 IPA 发布到本仓库 Releases。
 
 on:
   workflow_dispatch:
   push:
     branches: [main]
+  schedule:
+    # 每天 UTC 0 点（北京时间 8 点）自动同步上游并构建
+    - cron: '0 0 * * *'
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   build:
@@ -19,8 +23,23 @@ jobs:
     runs-on: macos-26
     timeout-minutes: 60
     steps:
+      - name: 同步上游仓库
+        # 用 GitHub 官方 merge-upstream API 把上游新提交合并进本 fork，保留本地改动；
+        # 已是最新时接口返回 204，非 fork 仓库直接跳过。
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ "$(gh api "repos/$GITHUB_REPOSITORY" --jq .fork)" != "true" ]; then
+            echo "不是 fork，跳过同步"
+            exit 0
+          fi
+          gh api -X POST "repos/$GITHUB_REPOSITORY/merge-upstream" -f branch=main
+
       - name: 检出源码
+        # 同步可能产生新提交，因此显式检出最新 main，而不是触发本次运行的旧 SHA。
         uses: actions/checkout@v4
+        with:
+          ref: main
 
       - name: 固定 Xcode 26.6
         # 官方文档写明首轮构建使用 Xcode 26.6；runner 默认即为该版本，这里显式固定。
@@ -75,3 +94,22 @@ jobs:
           name: Scrcpy-unsigned-ipa
           path: build/Scrcpy-unsigned.ipa
           if-no-files-found: error
+
+      - name: 发布到 Releases
+        # 标签按 project.yml 的版本号 + build 号生成，如 v1.2.0-12；
+        # 同一版本重复构建时覆盖已有附件，不重复创建 Release。
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          version=$(sed -n 's/^ *MARKETING_VERSION: *//p' project.yml | head -1)
+          build=$(sed -n 's/^ *CURRENT_PROJECT_VERSION: *//p' project.yml | head -1 | tr -d "'")
+          tag="v${version}-${build}"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" build/Scrcpy-unsigned.ipa --clobber
+          else
+            gh release create "$tag" build/Scrcpy-unsigned.ipa \
+              --title "Scrcpy-unsigned ${version} (${build})" \
+              --notes "自动构建的未签名 IPA（arm64），安装前需自行签名。源码：${GITHUB_SHA:0:10}（main）。" \
+              --target main
+          fi
