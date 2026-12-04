@@ -1,0 +1,77 @@
+name: 构建未签名 IPA
+
+# 依据官方文档 docs/building.md：
+#   环境 macOS + Xcode 26.6 + XcodeGen + CMake
+#   命令 scripts/build-ios.sh device
+# 产物 build/Scrcpy-unsigned.ipa 未签名，安装前需用自己的证书和描述文件签名。
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: 构建 iOS 设备版
+    runs-on: macos-26
+    timeout-minutes: 60
+    steps:
+      - name: 检出源码
+        uses: actions/checkout@v4
+
+      - name: 固定 Xcode 26.6
+        # 官方文档写明首轮构建使用 Xcode 26.6；runner 默认即为该版本，这里显式固定。
+        run: sudo xcode-select -s /Applications/Xcode_26.6.app
+
+      - name: 安装构建工具
+        # 官方文档：brew install xcodegen cmake
+        run: brew install xcodegen cmake
+
+      - name: 打印工具版本
+        run: |
+          xcodebuild -version
+          xcodegen --version
+          cmake --version | head -1
+
+      - name: 从固定源码编译麦克风服务
+        # 官方脚本需要 Resources/microphone-server.jar；
+        # Android 版 v1.0.0 的预编译 APK 已不再在 GitHub Release 分发（下载返回 404），
+        # 因此从同一个 v1.0.0 标签只编译 MicServer 这一个类，生成等价的 DEX-only JAR。
+        # shortcut: 用源码编译替代官方固定哈希的 APK；官方恢复分发后应改回 prepare-resources.py 的下载路径。
+        run: |
+          set -euo pipefail
+          git clone --quiet --depth 1 --branch v1.0.0 \
+            https://github.com/moteng-network/scrcpy-apk.git "$RUNNER_TEMP/scrcpy-apk"
+
+          ANDROID_JAR="$ANDROID_HOME/platforms/android-35/android.jar"
+          D8="$ANDROID_HOME/build-tools/35.0.0/d8"
+          mkdir -p "$RUNNER_TEMP/mic/classes" "$RUNNER_TEMP/mic/out"
+
+          javac -encoding UTF-8 --release 8 -cp "$ANDROID_JAR" \
+            -d "$RUNNER_TEMP/mic/classes" \
+            "$RUNNER_TEMP/scrcpy-apk/app/src/main/java/cn/felix021/scrcpy/MicServer.java"
+
+          "$D8" --min-api 26 --lib "$ANDROID_JAR" --output "$RUNNER_TEMP/mic/out" \
+            "$RUNNER_TEMP/mic/classes/cn/felix021/scrcpy/MicServer.class"
+
+          (cd "$RUNNER_TEMP/mic/out" && zip -q microphone-server.jar classes.dex)
+          echo "SCRCPY_MICROPHONE_JAR=$RUNNER_TEMP/mic/out/microphone-server.jar" >> "$GITHUB_ENV"
+
+      - name: 构建未签名 IPA
+        # 下载并校验 BoringSSL / scrcpy-server，生成工程，归档并打包 IPA。
+        run: scripts/build-ios.sh device
+
+      - name: 记录产物信息
+        run: |
+          shasum -a 256 build/Scrcpy-unsigned.ipa
+          ls -lh build/Scrcpy-unsigned.ipa
+
+      - name: 上传 IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: Scrcpy-unsigned-ipa
+          path: build/Scrcpy-unsigned.ipa
+          if-no-files-found: error

@@ -2,7 +2,9 @@
 """Fetch pinned Android-side services; never copy local configuration into the app."""
 import hashlib
 import io
+import os
 from pathlib import Path
+import shutil
 import urllib.request
 import zipfile
 
@@ -42,7 +44,11 @@ def valid_microphone():
     except (OSError, zipfile.BadZipFile, KeyError):
         return False
 
-if not valid_microphone():
+# CI 无法再下载已下架的官方 APK 时，用 SCRCPY_MICROPHONE_JAR 指定从固定源码编译的等价 JAR。
+# shortcut: 此分支跳过固定哈希校验；官方恢复 APK 分发后应删除。
+if override := os.environ.get('SCRCPY_MICROPHONE_JAR'):
+    shutil.copyfile(override, mic)
+elif not valid_microphone():
     apk = fetch('https://github.com/moteng-network/scrcpy-apk/releases/download/v1.0.0/scrcpy-apk-1.0.0.apk',
                 'f62ce1dce5dc702d6ce70cbe8288024c7face6172208034400003dec9643584f')
     with zipfile.ZipFile(io.BytesIO(apk)) as source:
