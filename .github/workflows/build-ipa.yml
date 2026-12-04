@@ -47,7 +47,11 @@ jobs:
         # 官方文档使用 Xcode 26.6；macos-26 镜像默认即为该版本。
         # 取镜像内最新的 26.x，避免 runner 镜像更新后写死的路径失效。
         run: |
-          xcode=$(ls -d /Applications/Xcode_26.*.app | sort -V | tail -1)
+          # macOS 自带 BSD sort 不支持 -V，缺少 26.6 时取字典序最后一个 26.x。
+          xcode=/Applications/Xcode_26.6.app
+          if [ ! -d "$xcode" ]; then
+            xcode=$(ls -d /Applications/Xcode_26.*.app | tail -1)
+          fi
           sudo xcode-select -s "$xcode"
           xcodebuild -version
 
