@@ -20,7 +20,7 @@ permissions:
 jobs:
   build:
     name: 构建 iOS 设备版
-    runs-on: macos-15
+    runs-on: macos-26
     timeout-minutes: 60
     steps:
       - name: 同步上游仓库
@@ -42,8 +42,8 @@ jobs:
           ref: main
 
       - name: 固定 Xcode 26
-        # 官方文档使用 Xcode 26.6；macos-15 镜像提供到 26.3，这里取镜像内最新的 26.x。
-        # macos-26 镜像提供 26.6，换回时无需改这里。
+        # 官方文档使用 Xcode 26.6；macos-26 镜像默认即为该版本。
+        # 取镜像内最新的 26.x，避免 runner 镜像更新后写死的路径失效。
         run: |
           xcode=$(ls -d /Applications/Xcode_26.*.app | sort -V | tail -1)
           sudo xcode-select -s "$xcode"
