@@ -16,6 +16,24 @@ public enum DisplayControlTrace {
 }
 #endif
 
+// Protected by the session lock. Only the first message schedules a writer.
+struct ControlBatch {
+    private var bytes = Data()
+    private var count = 0
+
+    mutating func append(_ message: Data) throws -> Bool {
+        guard count < 256 else { throw ScrcpyError.message("Control queue congested") }
+        bytes.append(message)
+        count += 1
+        return count == 1
+    }
+
+    mutating func take() -> Data {
+        defer { self = ControlBatch() }
+        return bytes
+    }
+}
+
 public final class ScrcpySession {
     public var onStatus: ((String) -> Void)?
     public var onReady: ((String) -> Void)?
@@ -33,8 +51,9 @@ public final class ScrcpySession {
     private var connection: AdbConnection?, control: AdbStream?, settings: RemoteSettings?
     private var videoShell: AdbStream?, audioShell: AdbStream?, audioStream: AdbStream?, microphoneShell: AdbStream?, microphoneStream: AdbStream?
     private var closing = false, connected = false, rendered = false, microphoneUploaded = false
-    private var audioEpoch = 0, microphoneEpoch = 0, controlPending = 0, micPending = 0
+    private var audioEpoch = 0, microphoneEpoch = 0, micPending = 0
     private var audioQueue = DispatchQueue(label: "scrcpy.audio.settings"), micQueue = DispatchQueue(label: "scrcpy.mic.settings")
+    private var controlBatch = ControlBatch()
     private let controlQueue = DispatchQueue(label: "scrcpy.control"), pcmQueue = DispatchQueue(label: "scrcpy.mic.pcm")
     private let id = String(UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(8)).lowercased()
     private var serverPath: String { "/data/local/tmp/scrcpy-ios-\(id).jar" }
@@ -46,6 +65,126 @@ public final class ScrcpySession {
         try profile.validate(); var safe = profile; safe.forwardMic = profile.forwardMic && !profile.viewOnly; self.profile = safe; self.identity = identity; self.serverURL = serverURL; self.microphoneURL = microphoneURL
     }
     private var active: Bool { lock.withValue { !closing } }
+
+    public func controlWakefulness() throws -> String {
+        let data = try controlShell("dumpsys power 2>/dev/null | grep 'mWakefulness='", limit: 1024)
+        let value = String(decoding:data,as:UTF8.self).split(whereSeparator:\.isNewline).first?
+            .split(separator:"=").last?.trimmingCharacters(in:.whitespacesAndNewlines)
+        return ["Awake","Asleep","Dozing","Dreaming"].first { $0 == value } ?? "Unknown"
+    }
+
+    public func waitForControlDelivery() -> Bool {
+        let delivered=DispatchSemaphore(value:0)
+        controlQueue.async { [weak self] in
+            guard let self,let channel=self.lock.withValue({ self.control }) else { return }
+            if (try? channel.flush(timeout:1)) != nil { delivered.signal() }
+        }
+        return delivered.wait(timeout:.now()+2) == .success
+    }
+
+    public func awaitInteractiveDisplay() throws -> Bool {
+        guard waitForControlDelivery() else { return false }
+        let command = #"""
+        attempt=0
+        while [ "$attempt" -lt 40 ]; do
+            attempt=$((attempt+1))
+            power=$(dumpsys power 2>/dev/null)
+            case "$power" in *mWakefulness=Awake*);; *) sleep 0.15; continue;; esac
+            case "$power" in *mWakefulnessChanging=true*) sleep 0.15; continue;; esac
+            case "$power" in *'Display Power: state=ON'*);; *'Display Power: state='*) sleep 0.15; continue;; esac
+            policy=$(dumpsys window policy 2>/dev/null)
+            case "$policy" in *mScreenOnFully=true*);; *mScreenOnFully=false*) sleep 0.15; continue;; esac
+            case "$policy" in *screenState=SCREEN_STATE_OFF*|*screenState=SCREEN_STATE_TURNING_ON*) sleep 0.15; continue;; esac
+            printf 'TOUCH_READY'; exit 0
+        done
+        printf 'TOUCH_NOT_READY'
+        """#
+        return try controlShell(command,limit:128) == Data("TOUCH_READY".utf8)
+    }
+
+    public func requestAndroidWake() throws {
+        _ = try controlShell("input keyevent KEYCODE_WAKEUP",limit:1024)
+    }
+
+    public func swipeOnDevice(x:Int,y:Int,toX:Int,toY:Int,landscape:Bool) throws {
+        guard [x,y,toX,toY].allSatisfy({ (0...1000).contains($0) }) else { throw AIControlFailure.unreadable }
+        let swipeUp=y-toY>=200 && y-toY>abs(toX-x)
+        let dismissSwipeLock = swipeUp ? #"""
+        keyguard=$(dumpsys window policy 2>/dev/null | sed -n '/^[[:space:]]*KeyguardServiceDelegate[[:space:]]*$/,$p');
+        showing=$(printf '%s\n' "$keyguard" | sed -n 's/^[[:space:]]*showing=//p' | head -n 1);
+        secure=$(printf '%s\n' "$keyguard" | sed -n 's/^[[:space:]]*secure=//p' | head -n 1);
+        if [ "$showing" = true ] && [ "$secure" = false ]; then wm dismiss-keyguard </dev/null; exit $?; fi;
+        """# : ""
+        let command = """
+        \(dismissSwipeLock)
+        size=$(wm size </dev/null | tail -n 1); size=${size##*: }; w=${size%x*}; h=${size#*x};
+        case "$w:$h" in *[!0-9:]*|:*|*:) exit 1;; esac;
+        [ "$w" -gt 0 ] && [ "$h" -gt 0 ] || exit 1;
+        if \(landscape ? #"[ "$w" -lt "$h" ]"# : #"[ "$w" -gt "$h" ]"#); then t=$w; w=$h; h=$t; fi;
+        input touchscreen swipe $((\(x)*(w-1)/1000)) $((\(y)*(h-1)/1000)) $((\(toX)*(w-1)/1000)) $((\(toY)*(h-1)/1000)) 350
+        """
+        _ = try controlShell(command,limit:1024)
+    }
+
+    public func openControlSettings(storage: Bool) throws {
+        let action = storage ? "android.settings.INTERNAL_STORAGE_SETTINGS" : "android.settings.SETTINGS"
+        let output = try controlShell("am start -W -a " + action, limit: 4096)
+        guard String(decoding:output,as:UTF8.self).contains("Status: ok") else { throw AIControlFailure.toolFailed }
+    }
+
+    public func searchWeb(engine:String,query:String) throws {
+        let endpoint: (base:String,parameter:String)
+        switch engine {
+        case "baidu": endpoint=("https://www.baidu.com/s","wd")
+        case "google": endpoint=("https://www.google.com/search","q")
+        case "bing": endpoint=("https://www.bing.com/search","q")
+        default: throw AIControlFailure.invalidAction
+        }
+        let unreserved=CharacterSet(charactersIn:"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~")
+        guard !query.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty,query.utf8.count<=1024,
+              let encoded=query.addingPercentEncoding(withAllowedCharacters:unreserved) else { throw AIControlFailure.invalidAction }
+        let url=endpoint.base+"?"+endpoint.parameter+"="+encoded
+        let output=try controlShell("am start -W -a android.intent.action.VIEW -d '"+url+"'",limit:4096)
+        guard String(decoding:output,as:UTF8.self).contains("Status: ok") else { throw AIControlFailure.toolFailed }
+    }
+
+    public func readControlHierarchy() throws -> Data {
+        let path = "/data/local/tmp/scrcpy-ios-ui-\(id)-\(UUID().uuidString).xml"
+        let command = "trap 'rm -f \(path)' EXIT; trap 'exit' HUP INT TERM; uiautomator dump \(path) >/dev/null 2>&1 && cat \(path)"
+        return try controlShell(command,limit:1_048_576,readTimeout:3.5)
+    }
+
+    public func tapControlNode(x: Int, y: Int) throws {
+        guard (0...65535).contains(x), (0...65535).contains(y) else { throw AIControlFailure.unreadable }
+        _ = try controlShell("input tap \(x) \(y)", limit: 2048)
+    }
+
+    public func vibrateForAI(milliseconds: Int) throws {
+        guard (50...500).contains(milliseconds) else { throw AIControlFailure.unreadable }
+        do { _ = try controlShell("cmd vibrator_manager synced oneshot \(milliseconds)", limit: 2048) }
+        catch { throw AIControlFailure.toolFailed }
+    }
+
+    private func controlShell(_ command: String, limit: Int, readTimeout: TimeInterval = 10) throws -> Data {
+        let adb = try lock.withValue {
+            guard !closing, connected, !profile.viewOnly, let connection else { throw AIControlFailure.disconnected }
+            return connection
+        }
+        let marker = Data("\n__SCRCPY_AI_COMPLETE__\n".utf8)
+        let stream = try adb.open("shell:(\(command)) && printf '\\n__SCRCPY_AI_COMPLETE__\\n'", timeout: 5)
+        let timeout = DispatchWorkItem { stream.close() }
+        DispatchQueue.global().asyncAfter(deadline: .now() + readTimeout, execute: timeout)
+        defer { timeout.cancel(); stream.close() }
+        var output = Data()
+        while let chunk = try? stream.readChunk() {
+            guard output.count + chunk.count <= limit else { throw AIControlFailure.unreadable }
+            output.append(chunk)
+            if output.suffix(marker.count) == marker {
+                return output.dropLast(marker.count)
+            }
+        }
+        throw AIControlFailure.unreadable
+    }
     public func start() {
         Thread.detachNewThread { [self] in
             do { try run() } catch { fail(error) }
@@ -87,8 +226,7 @@ public final class ScrcpySession {
         let scid = String(format: "%08x", UInt32.random(in: 1...0x7fffffff))
         let command = "CLASSPATH=\(videoPath) app_process / com.genymobile.scrcpy.Server 5.0.1 scid=\(scid) tunnel_forward=true audio=false video=true cleanup=true clipboard_autosync=false power_on=true max_size=\(profile.maxSize) video_bit_rate=\(profile.bitrate * 1000000) max_fps=\(profile.fps) video_codec=\(profile.codec) control=\(!profile.viewOnly) stay_awake=false"
         let shell = try adb.open("shell:" + owned(command)); lock.withValue { videoShell = shell }; drain(shell, name: "Video")
-        let video = try openSocket(adb, name: "scrcpy_" + scid)
-        guard try video.read(1)[0] == 0 else { throw ScrcpyError.message("Invalid video handshake") }
+        let video = try openSocket(adb, name: "scrcpy_" + scid, dummyByte: true)
         if !profile.viewOnly {
             let channel = try adb.open("localabstract:scrcpy_" + scid)
             lock.withValue { control = channel }
@@ -114,10 +252,22 @@ public final class ScrcpySession {
             if !frame.config && lock.withValue({ !rendered }) { lock.withValue { rendered = true }; onReady?(name) }
         }
     }
-    private func openSocket(_ adb: AdbConnection, name: String) throws -> AdbStream {
+    /// Some ADB daemons (e.g. altdb) acknowledge OPEN before connecting and send CLSE when the socket
+    /// does not exist yet, like `adb forward`. scrcpy's tunnel_forward dummy byte tells a real
+    /// connection apart, so read it inside the retry loop, as the desktop client does.
+    private func openSocket(_ adb: AdbConnection, name: String, dummyByte: Bool = false, audioGeneration: Int? = nil) throws -> AdbStream {
         for _ in 0..<100 {
-            guard active else { throw ScrcpyError.message("Cancelled") }
-            if let stream = try? adb.open("localabstract:" + name, timeout: 1) { return stream }
+            guard active, audioGeneration.map(audioCurrent) ?? true else { throw ScrcpyError.message("Cancelled") }
+            if let stream = try? adb.open("localabstract:" + name, timeout: 1) {
+                guard dummyByte else { return stream }
+                do {
+                    if try stream.readForwardHandshake(timeout: 3) { return stream }
+                } catch {
+                    stream.close()
+                    throw error
+                }
+                stream.close()
+            }
             Thread.sleep(forTimeInterval: 0.08)
         }
         throw ScrcpyError.message("Remote service did not create its socket")
@@ -134,12 +284,20 @@ public final class ScrcpySession {
         guard String(decoding: answer.prefix(4), as: UTF8.self) == "OKAY" else { throw ScrcpyError.message("Remote service upload failed") }
     }
     public func send(_ bytes: Data) {
-        let accepted = lock.withValue { () -> Bool in guard !closing, !profile.viewOnly, control != nil else { return false }; controlPending += 1; return controlPending <= 256 }
-        guard accepted else { if lock.withValue({ controlPending > 256 }) { fail(ScrcpyError.message("Control queue congested")) }; return }
-        controlQueue.async { [weak self] in
-            guard let self else { return }; defer { self.lock.withValue { self.controlPending -= 1 } }
-            do { try self.lock.withValue { self.control }?.write(bytes) } catch { self.fail(error) }
-        }
+        do {
+            try lock.withValue {
+                guard !closing, !profile.viewOnly, let channel = control, try controlBatch.append(bytes) else { return }
+                controlQueue.async { [weak self] in
+                    guard let self else { return }
+                    do {
+                        // Include messages received while waiting for the preceding WRTE's OKAY.
+                        try channel.flush(timeout: 15)
+                        let batch = self.lock.withValue { self.controlBatch.take() }
+                        try channel.write(batch)
+                    } catch { self.fail(error) }
+                }
+            }
+        } catch { fail(error) }
     }
     public func key(_ code: UInt32, meta: UInt32 = 0) { send(Control.chord(code, meta: meta)) }
     public func paste(_ text: String) throws { send(try Control.paste(text)) }
@@ -162,6 +320,7 @@ public final class ScrcpySession {
     }
     public func rotate(right: Bool) { lock.withValue { !closing && !profile.viewOnly ? settings : nil }?.send(right ? "R" : "L") }
     public func setAwake(_ value: Bool) { let remote = lock.withValue { () -> RemoteSettings? in profile.stayAwake = value; return !closing ? settings : nil }; remote?.send(value ? "w1" : "w0") }
+    public func keepScreenOnForAI(_ value: Bool) { lock.withValue { !closing && !profile.viewOnly ? settings : nil }?.send(value ? "ai1" : "ai0") }
     public func setAudio(_ value: Bool) {
         let epoch = lock.withValue { () -> Int in profile.forwardAudio = value; audioEpoch += 1; return audioEpoch }
         audioQueue.async { [weak self] in self?.updateAudio(epoch: epoch) }
@@ -175,13 +334,13 @@ public final class ScrcpySession {
         do {
             let scid = String(format: "%08x", UInt32.random(in: 1...0x7fffffff))
             shell = try adb.open("shell:" + owned("CLASSPATH=\(serverPath) app_process / com.genymobile.scrcpy.Server 5.0.1 scid=\(scid) tunnel_forward=true video=false audio=true audio_codec=aac control=false cleanup=false send_device_meta=false"))
-            drain(shell!, name: "Audio"); stream = try openSocket(adb, name: "scrcpy_" + scid)
+            drain(shell!, name: "Audio"); stream = try openSocket(adb, name: "scrcpy_" + scid, dummyByte: true, audioGeneration: epoch)
             let committed = lock.withValue { () -> Bool in guard !closing && audioEpoch == epoch && profile.forwardAudio else { return false }; audioShell = shell; audioStream = stream; return true }
             guard committed else { shell?.close(); stream?.close(); return }
             let input = stream!
             Thread.detachNewThread { [weak self] in
                 do {
-                    guard try input.read(1)[0] == 0, try input.read(4).uint32BE() == 0x00616163 else { throw ScrcpyError.message("Remote audio requires Android 11+ and an unlocked device") }
+                    guard try input.read(4).uint32BE() == 0x00616163 else { throw ScrcpyError.message("Remote audio requires Android 11+ and an unlocked device") }
                     while self?.audioCurrent(epoch) == true {
                         let header = try input.read(12), length = header.uint32BE(8)
                         guard length > 0 && length <= 1024 * 1024 else { throw ScrcpyError.message("Invalid audio frame") }

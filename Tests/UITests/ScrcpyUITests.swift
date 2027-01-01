@@ -40,11 +40,23 @@ final class ScrcpyUITests: XCTestCase {
         XCTAssertEqual(app.textFields["proxyHost"].value as? String,"proxy.example");XCTAssertEqual(app.textFields["proxyPort"].value as? String,"1080")
         snapshot(app,"proxy-profile-restored")
     }
+    func testAboutIsInItsOwnPage() {
+        let app = launch()
+        XCTAssertTrue(app.buttons["appSettings"].waitForExistence(timeout:15))
+        app.buttons["appSettings"].tap(); XCTAssertTrue(app.buttons["appAbout"].waitForExistence(timeout:5))
+        XCTAssertFalse(app.staticTexts["appVersion"].exists)
+        app.buttons["appAbout"].tap()
+        XCTAssertTrue(app.staticTexts["appVersion"].waitForExistence(timeout:5))
+        snapshot(app,"settings-english")
+        app.buttons["aboutDone"].tap()
+        XCTAssertTrue(app.buttons["settingsDone"].waitForExistence(timeout:5))
+    }
+
     func testConfigurationAndLanguage() throws {
         let app = launch(); XCTAssertTrue(app.buttons["connect"].waitForExistence(timeout:15))
         replace(app.textFields["host"],"draft-device.example")
-        app.buttons["appSettings"].tap(); XCTAssertTrue(app.staticTexts["About"].waitForExistence(timeout:5)); XCTAssertTrue(app.staticTexts["appVersion"].exists)
-        snapshot(app,"settings-english")
+        app.buttons["appSettings"].tap()
+        XCTAssertTrue(app.buttons["appAbout"].waitForExistence(timeout:5))
         app.buttons["languagePicker"].tap(); app.buttons["简体中文"].tap(); app.buttons["settingsDone"].tap()
         XCTAssertEqual(app.textFields["host"].value as? String,"draft-device.example"); XCTAssertTrue(app.staticTexts["远程控制"].exists)
         app.buttons["appSettings"].tap(); app.buttons["languagePicker"].tap(); app.buttons["English"].tap(); app.buttons["settingsDone"].tap()

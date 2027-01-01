@@ -59,6 +59,7 @@ struct FormField: View {
 struct SheetPanel<Content: View, Footer: View>: View {
     let title: String, subtitle: String
     @ObservedObject var model: AppModel
+    var alignToBottom = true
     @ViewBuilder let content: () -> Content
     @ViewBuilder let footer: () -> Footer
     var body: some View {
@@ -71,7 +72,7 @@ struct SheetPanel<Content: View, Footer: View>: View {
                 Spacer(minLength:0)
             }.padding(.horizontal,22).padding(.top,20).padding(.bottom,12)
                 .frame(maxWidth:960,alignment:.leading).frame(maxWidth:.infinity)
-            SettingsScroll(alignToBottom:true) {
+            SettingsScroll(alignToBottom:alignToBottom) {
                 VStack(alignment:.leading,spacing:16) { NoticeBanner(model:model); content() }
                     .padding(22).frame(maxWidth:960,alignment:.leading).frame(maxWidth:.infinity)
             } footer: { footer().padding(.horizontal,22) }
@@ -110,11 +111,12 @@ struct RootView: View {
     @State private var profiles = false
     @State private var save = false
     @State private var runtime = false
+    @State private var ai: AITrayPresentation = .closed
     @State private var text = false
     @State private var pairing = false
     var body: some View {
         Group {
-            if model.active { MirrorView(model:model,showSettings:{runtime=true},showText:{text=true}) }
+            if model.active { MirrorView(model:model,showSettings:{runtime=true},showText:{text=true},ai:$ai) }
             else { form }
         }
         .background(Theme.background.ignoresSafeArea()).foregroundStyle(.white)
@@ -122,10 +124,10 @@ struct RootView: View {
         .fullScreenCover(isPresented:$appSettings) { ApplicationSettings(model:model) }
         .sheet(isPresented:$profiles) { ProfilePicker(model:model).presentationDetents([.medium,.large]) }
         .sheet(isPresented:$save) { SaveProfile(model:model).presentationDetents([.height(290),.medium]) }
-        .fullScreenCover(isPresented:$runtime) { RuntimeSettings(model:model) }
+        .fullScreenCover(isPresented:$runtime) { RuntimeSettings(model:model,showAI:{ runtime=false; ai = .expanded }) }
         .sheet(isPresented:$pairing) { PairingView(model:model).presentationDetents([.large]) }
         .sheet(isPresented:$text) { TextEditorSheet(model:model).presentationDetents([.medium,.large]) }
-        .onChange(of:model.active) { if !$0 { runtime=false; text=false } }
+        .onChange(of:model.active) { if !$0 { runtime=false; text=false; ai = .closed } }
         .onChange(of:model.profile.id) { _ in if !model.active && !model.profile.name.isEmpty { proxyExpanded=model.profile.proxy.enabled } }
         .onAppear { proxyExpanded=model.profile.proxy.enabled }
         .onChange(of:model.host) { _ in showLocalIPs=false }
@@ -224,6 +226,7 @@ struct RootView: View {
                 VStack(alignment:.leading,spacing:7) { Text(L("视频编码","Video codec")).font(.system(size:12)).foregroundStyle(Theme.muted); Menu { Button("H.264") { model.profile.codec="h264" }; Button("H.265") { model.profile.codec="h265" } } label: { HStack { Text(model.profile.codec == "h264" ? "H.264" : "H.265"); Spacer(); Image(systemName:"chevron.down") }.padding(12).background(Theme.field).clipShape(RoundedRectangle(cornerRadius:12)) }.accessibilityIdentifier("codec") }.frame(maxWidth:.infinity)
             }
             Toggle(L("展示虚拟按键","Show navigation keys"),isOn:model.option(\.showNavigation))
+            Toggle(L("边缘导航手势","Edge navigation gestures"),isOn:model.option(\.edgeGestures))
             Toggle(L("仅观看","View only"),isOn:model.option(\.viewOnly))
             Divider().overlay(Theme.muted.opacity(0.15))
             Toggle(L("播放远端声音","Play remote audio"),isOn:model.option(\.forwardAudio))

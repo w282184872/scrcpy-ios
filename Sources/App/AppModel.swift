@@ -35,6 +35,10 @@ private final class ProfileStore {
 }
 
 @MainActor final class AppModel: NSObject, ObservableObject, AVPictureInPictureControllerDelegate, AVPictureInPictureSampleBufferPlaybackDelegate {
+    lazy var aiProviders = AIProviderStore()
+    @Published var aiEnabled = UserDefaults.standard.bool(forKey: "ai.enabled") {
+        didSet { UserDefaults.standard.set(aiEnabled, forKey: "ai.enabled") }
+    }
     @Published var profile = Profile()
     @Published var host = ""
     @Published var port = "5555"
@@ -73,8 +77,9 @@ private final class ProfileStore {
         do { let store = try ProfileStore(); self.store = store
             #if DEBUG
             if CommandLine.arguments.contains("--ui-test-reset") {
+                aiEnabled = false
                 try? FileManager.default.removeItem(at:store.file)
-                for key in UserDefaults.standard.dictionaryRepresentation().keys where key.hasPrefix("controls.tray.") || key.hasPrefix("controls.map.") {
+                for key in UserDefaults.standard.dictionaryRepresentation().keys where key.hasPrefix("controls.tray.") || key.hasPrefix("controls.map.") || key.hasPrefix("ai.tray.") {
                     UserDefaults.standard.removeObject(forKey:key)
                 }
             }
@@ -83,10 +88,41 @@ private final class ProfileStore {
         } catch { notice = L("无法读取已保存配置：", "Cannot read saved profiles: ") + userMessage(error) }
         #if DEBUG
         let env = ProcessInfo.processInfo.environment
+        if CommandLine.arguments.contains("--ui-test-ai") { aiEnabled = true }
         if let testHost = env["SCRCPY_TEST_HOST"] { host = testHost; port = env["SCRCPY_TEST_PORT"] ?? "5555"; profile.forwardAudio = env["SCRCPY_TEST_AUDIO"] == "1"; profile.syncRotation = false; if let codec = env["SCRCPY_TEST_CODEC"] { profile.codec = codec } }
         if CommandLine.arguments.contains("--ui-test-mirror") {
             active = true; ready = true; status = "Preview"; profile.forwardAudio = false
             profile.viewOnly = CommandLine.arguments.contains("--ui-test-view-only")
+            let sample = CommandLine.arguments.contains("--ui-test-ai-sample")
+            if (sample || CommandLine.arguments.contains("--ui-test-ai-failure")), env["SCRCPY_AI_TEST_STORE"] != nil {
+                var provider=AIProvider()
+                provider.baseURL="https://example.invalid"
+                var turn: AITrayTurn
+                if sample {
+                    provider.name="示例服务"
+                    provider.models=[AIProviderModel(name:"Demo Pro"), AIProviderModel(name:"Demo Mini")]
+                    turn=AITrayTurn(instruction:"手机还剩多少存储空间？",skillID:nil)
+                    turn.phase = .completed
+                    turn.outcome="还剩 46.8 GB，共 128 GB。照片和视频占用最多，约 37 GB。可以先清理下载目录里不再需要的文件。"
+                    if CommandLine.arguments.contains("--ui-test-ai-markdown") {
+                        turn.outcome="## 存储空间\n\n还剩 **46.8 GB**。\n\n[查看说明](https://example.org/help)"
+                    }
+                    turn.activity=["打开存储设置","读取存储空间"]
+                } else {
+                    provider.name="UI test"
+                    provider.models=[AIProviderModel(name:"fixture")]
+                    turn=AITrayTurn(instruction:"Search for tomorrow's weather",skillID:nil)
+                    turn.phase = .failed
+                    turn.activity=(1...16).map { "Clicked item \($0)" }
+                    turn.outcome="The model did not return a valid action."
+                }
+                try? aiProviders.save(provider)
+                turn.sentAt=Date(timeIntervalSinceNow:-12);turn.finishedAt=Date();turn.elapsed=12
+                turn.usage=AIModelUsage(input:18,cached:5,output:7)
+                var book=AITrayBook()
+                book.conversations[0].turns=[turn]
+                try? AITrayHistory.save(book,profile:profile.id)
+            }
         }
         if CommandLine.arguments.contains("--autoconnect") { DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in self?.connect() } }
         #endif
@@ -153,7 +189,7 @@ private final class ProfileStore {
         case \.forwardMic: audio?.configure(playback: profile.forwardAudio, microphone: profile.forwardMic && !profile.viewOnly); session?.setMicrophone(value)
         case \.syncRotation: session?.setSyncRotation(value)
         case \.stayAwake: session?.setAwake(value)
-        case \.showNavigation: cancelInput?()
+        case \.showNavigation, \.edgeGestures: cancelInput?()
         default: break
         }
         persistRuntime()
@@ -234,6 +270,7 @@ private final class ProfileStore {
     func orientation(_ landscape: Bool) { guard self.landscape != landscape else { return }; cancelInput?(); resetModifiers?(); self.landscape = landscape; session?.orientation(landscape: landscape) }
     func rotate(right: Bool) { cancelInput?(); session?.rotate(right: right) }
     func key(_ code: UInt32, meta: UInt32 = 0) { if !profile.viewOnly { session?.key(code, meta: meta) } }
+    var aiSession: ScrcpySession? { aiEnabled && ready && !profile.viewOnly ? session : nil }
     func touch(_ action: UInt8, pointer: UInt64, x: Int, y: Int, pressure: Double) { session?.send(Control.touch(action: action, pointer: pointer, x: x, y: y, width: videoWidth, height: videoHeight, pressure: pressure)) }
     func expandNotifications() { guard !profile.viewOnly else { return }; cancelInput?(); session?.expandNotifications() }
     func expandSettings() { guard !profile.viewOnly else { return }; cancelInput?(); session?.expandSettings() }

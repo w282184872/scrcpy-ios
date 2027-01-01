@@ -289,6 +289,7 @@ final class CanvasView: UIView, UIKeyInput {
         model?.touch(action, pointer: finger.id, x: x, y: y, pressure: action == 1 ? 0 : 1)
     }
     private func edge(_ point: CGPoint) -> Int? {
+        guard model?.profile.edgeGestures == true else { return nil }
         let frame = displayedRect
         let distances = [abs(point.x-frame.minX),abs(point.x-frame.maxX),abs(point.y-frame.maxY),abs(point.y-frame.minY)]
         let candidates = [point.x <= frame.minX+28, point.x >= frame.maxX-28, point.y >= frame.maxY-28, point.y <= frame.minY+28]

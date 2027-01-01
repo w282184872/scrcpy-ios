@@ -11,22 +11,34 @@ private struct LanguageRow: View {
 struct ApplicationSettings: View {
     @ObservedObject var model: AppModel
     @Environment(\.dismiss) private var dismiss
-    private var versionText: String {
-        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? ""
-        let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? ""
-        return L("版本 ","Version ") + version + " (" + build + ")"
-    }
+    @State private var aiSettings = false
+    @State private var showingAbout = false
     var body: some View {
-        SheetPanel(title:L("设置","Settings"),subtitle:L("语言与应用信息","Language and app information"),model:model) {
-            SettingsColumns {
-                VStack(alignment:.leading,spacing:16) {
-                    deviceName
-                    LanguageRow(model:model)
+        SheetPanel(title:L("设置","Settings"),subtitle:"",model:model) {
+            VStack(alignment:.leading,spacing:16) {
+                deviceName
+                LanguageRow(model:model)
+                VStack(alignment: .leading, spacing: 8) {
+                    Toggle(L("AI 控制（实验性）","AI control (experimental)"), isOn: $model.aiEnabled)
+                        .accessibilityIdentifier("aiEnabled")
+                    Text(L("App 不额外收费，需自备模型 API 密钥，提供商可能收费。执行任务时，指令和远端界面内容会发送给所选提供商。AI 会操作设备，可能出错。",
+                           "No extra app charge. Bring your own API key. Your provider may charge for usage and receives your instructions and remote screen content during tasks. AI can operate the device and make mistakes."))
+                        .font(.caption).foregroundStyle(Theme.muted).fixedSize(horizontal: false, vertical: true)
+                    if model.aiEnabled {
+                        Button { aiSettings = true } label: {
+                            Label(L("AI 控制设置","AI control settings"), systemImage: "cpu")
+                        }.buttonStyle(AppButton()).accessibilityIdentifier("aiProviders")
+                    }
                 }
-            } trailing: {
-                about
+                Button { showingAbout = true } label: {
+                    Label(L("关于","About"), systemImage: "info.circle")
+                }.buttonStyle(AppButton()).accessibilityIdentifier("appAbout")
             }
         } footer: { Button(L("完成","Done")) { dismiss() }.buttonStyle(AppButton(primary:true)).accessibilityIdentifier("settingsDone") }
+        .sheet(isPresented: $aiSettings) {
+            AIControlSettingsView(model: model, store: model.aiProviders).presentationDetents([.large])
+        }
+        .sheet(isPresented: $showingAbout) { AboutSettings(model: model).presentationDetents([.large]) }
     }
     private var deviceName: some View {
         VStack(alignment:.leading,spacing:8) {
@@ -35,9 +47,26 @@ struct ApplicationSettings: View {
             Text(L("Android 将显示为：","Shown on Android as: ")+model.advertisedLocalName).font(.system(size:11)).foregroundStyle(Theme.muted)
         }
     }
-    private var about: some View {
+}
+
+private struct AboutSettings: View {
+    @ObservedObject var model: AppModel
+    @Environment(\.dismiss) private var dismiss
+    private var versionText: String {
+        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? ""
+        let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? ""
+        return L("版本 ","Version ") + version + " (" + build + ")"
+    }
+    var body: some View {
+        SheetPanel(title:L("关于","About"),subtitle:"",model:model) {
+            details
+        } footer: {
+            Button(L("完成","Done")) { dismiss() }.buttonStyle(AppButton(primary:true)).accessibilityIdentifier("aboutDone")
+        }
+    }
+
+    private var details: some View {
         VStack(alignment:.leading,spacing:16) {
-            Text(L("关于","About")).font(.system(size:12,weight:.semibold)).foregroundStyle(Theme.muted)
             HStack(spacing:12) { Image("AppMark").resizable().frame(width:48,height:48).clipShape(RoundedRectangle(cornerRadius:12)); VStack(alignment:.leading,spacing:5) { Text(L("远控 · scrcpy","Remote · scrcpy")).font(.system(size:20,weight:.bold)); Text(L("用 iPhone 或 iPad 控制 Android。","Control Android from iPhone or iPad.")).font(.system(size:12)).foregroundStyle(Theme.muted) } }
             Text(versionText).font(.system(size:13)).accessibilityIdentifier("appVersion")
             Text(L("开源许可 · GPL-3.0","License · GPL-3.0")).font(.system(size:12)).foregroundStyle(Theme.muted)
@@ -52,14 +81,21 @@ struct RuntimeSettings: View {
     @ObservedObject var model: AppModel
     @Environment(\.dismiss) private var dismiss
     @State private var confirm = false
+    var showAI: () -> Void = {}
     var body: some View {
         SheetPanel(title:L("远控设置","Remote settings"),subtitle:L("修改立即生效，并记住当前连接配置。","Changes take effect immediately and are remembered for this profile."),model:model) {
             SettingsColumns {
                 VStack(alignment:.leading,spacing:20) {
                     HStack { Button { model.rotate(right:false) } label: { Label(L("向左旋转","Rotate left"),systemImage:"rotate.left") }.accessibilityIdentifier("rotateLeft"); Button { model.rotate(right:true) } label: { Label(L("向右旋转","Rotate right"),systemImage:"rotate.right") }.accessibilityIdentifier("rotateRight") }.buttonStyle(AppButton()).disabled(model.profile.viewOnly)
                     Toggle(L("展示虚拟按键","Show navigation keys"),isOn:model.option(\.showNavigation)).accessibilityIdentifier("opt.navigation")
+                    Toggle(L("边缘导航手势","Edge navigation gestures"),isOn:model.option(\.edgeGestures)).accessibilityIdentifier("opt.edgeGestures")
                     Toggle(L("充电时保持远端唤醒","Keep remote awake while charging"),isOn:model.option(\.stayAwake)).accessibilityIdentifier("opt.awake")
                     Toggle(L("同步远端屏幕方向","Sync remote orientation"),isOn:model.option(\.syncRotation)).disabled(model.profile.viewOnly).accessibilityIdentifier("opt.rotation")
+                    if model.aiEnabled {
+                        Button(action:showAI, label: { Label(L("AI 控制","AI control"),systemImage:"cpu") })
+                            .buttonStyle(AppButton()).disabled(!model.ready || model.profile.viewOnly)
+                            .accessibilityIdentifier("aiControl")
+                    }
                 }
             } trailing: {
                 VStack(alignment:.leading,spacing:20) {
